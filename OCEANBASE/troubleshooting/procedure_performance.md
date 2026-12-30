@@ -462,3 +462,264 @@ ORDER BY delta_ms DESC NULLS LAST, slow_ms DESC NULLS LAST;
 - [SQL Audit（V4.3.5）](https://docs.oceanbase.com/oceanbase-database/V4.3.5-sql-audit)
 
 字段还可对照 [4.3.5 BP1 公开源码中的 Oracle 审计视图定义](https://github.com/oceanbase/oceanbase/blob/v4.3.5_CE_BP1/src/share/inner_table/ob_inner_table_schema.28001_28050.cpp#L63)。以上 SQL 已用模拟数据检查汇总逻辑，未在 4.3.5.1 企业版 Oracle 租户实跑。实际排查时请先核对当前补丁版本的视图字段和采集结果。
+
+
+---
+
+## 用 DBMS_PROFILER 定位 PL/SQL 源码热点
+
+本节适用于 OceanBase 4.3.5.1 企业版 Oracle 租户。入口审计的 `PLSQL_EXEC_TIME` 偏高时，用 Profiler 记录一次调用的行级统计。过程已经长时间运行时，先在另一个连接采集 ASH 和 SQL Audit。能稳定复现后，再做限时采集或给过程加阶段标记。
+
+| 场景 | 排查入口 |
+|---|---|
+| 过程能在合理时间内跑完 | [采集一次调用](#采集一次调用并查找-runid) → [查最耗时的源码行](#按累计耗时排列源码行) |
+| 生产调用仍在运行 | [用 ASH 查看运行现场](#过程长时间未返回时先查-ash) |
+| 可复现，但无法等待正常结束 | [设置 PL 执行时限](#限时采集并保留已有-profiler-结果) |
+| 超时样本没有覆盖卡住的代码 | [增加阶段标记](#用阶段标记缩小排查范围) |
+
+示例沿用 `APP_USER.SP_35_CREATEMONTHDYZF_NJ`。替换其中的属主、过程名、参数、节点、会话号和时间。若过程会写数据或自行提交，用独立测试连接和可复现的数据做采集。
+
+### 采集一次调用并查找 RUNID
+
+在用于采集的账号下初始化统计对象。包按调用者权限执行，初始化会创建所需的表和序列。沿用默认的 `force_create => FALSE` 可以保留已有采集数据。 [DBMS_PROFILER 概述（V4.3.5）](https://docs.oceanbase.com/jp/oceanbase-database/V4.3.5-dbms_profiler-overview-oracle-compatible-mode) · [OB_INIT_OBJECTS（V4.3.5）](https://docs.oceanbase.com/jp/oceanbase-database/V4.3.5-ob_init_objects-oracle-compatible-mode)
+
+```sql
+-- 首次使用时执行。在有创建统计对象权限的诊断账号下操作。
+CALL DBMS_PROFILER.OB_INIT_OBJECTS();
+```
+
+在同一物理连接逐条执行以下语句。每次采集换一个注释，便于准确查到本次 `RUNID`。目标调用报错时，仍在原连接执行 `STOP_PROFILER`，然后检查采集结果。目标过程的参数需替换成现场值，无参过程使用空括号。
+
+```sql
+CALL DBMS_PROFILER.START_PROFILER(run_comment => 'sp_month_case_001');
+
+CALL APP_USER.SP_35_CREATEMONTHDYZF_NJ(/* 填写实际参数 */);
+
+CALL DBMS_PROFILER.STOP_PROFILER();
+
+SELECT runid, run_owner, run_date, run_comment
+FROM plsql_profiler_runs
+WHERE run_comment = 'sp_month_case_001'
+ORDER BY runid DESC;
+```
+
+`PLSQL_PROFILER_RUNS` 记录采集批次，`PLSQL_PROFILER_UNITS` 记录本次采集涉及的 PL 单元，`PLSQL_PROFILER_DATA` 记录各单元的行级统计。三张表按 `RUNID` 对应。单元表和行表还要同时用 `UNIT_NUMBER` 关联。 [DBMS_PROFILER 统计表和采集示例](https://www.oceanbase.com/docs/common-oceanbase-database-cn-1000000001433006)
+
+### 按累计耗时排列源码行
+
+把 `123` 换成查到的 `RUNID`。先查所有执行过的单元，热点可能落在子过程、函数或包体中。
+
+```sql
+SELECT *
+FROM (
+  SELECT u.unit_owner, u.unit_name, u.unit_type,
+         d.line# AS line_no,
+         d.total_occur AS executions,
+         ROUND(d.total_time / 1000000, 3) AS total_ms,
+         ROUND(d.total_time / NULLIF(d.total_occur, 0) / 1000000, 3) AS avg_ms,
+         ROUND(d.min_time / 1000000, 3) AS min_ms,
+         ROUND(d.max_time / 1000000, 3) AS max_ms
+  FROM plsql_profiler_data d
+  JOIN plsql_profiler_units u
+    ON u.runid = d.runid
+   AND u.unit_number = d.unit_number
+  WHERE d.runid = 123
+    AND d.total_occur > 0
+  ORDER BY d.total_time DESC, d.unit_number, d.line#
+)
+WHERE ROWNUM <= 20;
+```
+
+Profiler 行级耗时以**纳秒**记录，除以 `1,000,000` 得到毫秒。SQL Audit 的 `PLSQL_EXEC_TIME` 以**微秒**记录，除以 `1,000` 得到毫秒。Profiler 的调用行可能涵盖下层调用的耗时，和被调单元的行耗时一起求和会重复计时。 [Profiler 时间字段](https://www.oceanbase.com/docs/common-oceanbase-database-cn-1000000003382705) · [SQL Audit 时间字段（V4.3.5 Oracle 模式）](https://docs.oceanbase.com/oceanbase-database/V4.3.5-gv-ob_sql_audit-oracle-compatible-mode)
+
+| 排名结果 | 下一步 |
+|---|---|
+| 第 87 行执行 30,000 次，累计 9 秒，平均 0.3 毫秒 | 检查循环内的逐行 SQL、重复计算和业务处理量 |
+| 第 142 行执行 1 次，累计 6 秒 | 查看该行的语句和输入。若是子程序调用，展开同一 RUNID 下的被调用单元 |
+| 平均耗时低，最大值偏高 | 用相同输入范围复测，核对是否为部分参数或分支触发 |
+| 热点行是 SELECT、DML 或动态 SQL | 回到本次调用的入口 TRACE_ID，使用前文的 SQL Audit 脚本查子 SQL 的计划和等待 |
+
+### 在 4.3.5.1 将 CLOB 对应到源码行
+
+用排名中的属主和对象名查源码。独立过程用 `TYPE = 'PROCEDURE'`，独立函数用 `TYPE = 'FUNCTION'`。若热点在包内实现，用**包名**和 `TYPE = 'PACKAGE BODY'`，在包体中按行号找对应代码。
+
+```sql
+SELECT line, text
+FROM all_source
+WHERE owner = 'APP_USER'
+  AND name  = 'SP_35_CREATEMONTHDYZF_NJ'
+  AND type  = 'PROCEDURE'
+ORDER BY line;
+```
+
+4.3.5.1 对应的 BP1 公开源码中，`ALL_SOURCE` 对独立过程、函数和包返回的 `LINE` 为 1，`TEXT` 是包含原始换行的源码 CLOB。如果现场查询返回这种形态，Profiler 的 `LINE#` 对应 **CLOB 内部从 1 开始计数的行号**。把 `ALL_SOURCE.LINE` 与 `LINE#` 直接连接，会漏掉第 2 行以后的命中。查询返回多条源码行时，则可以用行号直接定位。 [BP1 的 ALL_SOURCE 视图定义](https://github.com/oceanbase/oceanbase/blob/v4.3.5_CE_BP1/src/share/inner_table/ob_inner_table_schema.25051_25100.cpp#L471)
+
+可以将 CLOB 原样导出到编辑器，保留空行和换行。也可以在 OBClient 运行下面的块，直接打印目标行及前后 3 行。示例适用于 `LINE = 1` 返回整段源码的情况，按 LF 分行，并去除 CRLF 的行尾 CR。每行最多显示 1000 字符。换成采集时对应的源码版本，避免后续发布造成行号偏移。 [OBClient 的 DBMS_OUTPUT 用法](https://docs.oceanbase.com/oceanbase-database/V4.3.5-main-functions-pl)
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_source      CLOB;
+  v_source_len  INTEGER;
+  v_start       INTEGER := 1;
+  v_end         INTEGER;
+  v_line_text   VARCHAR2(4000);
+  v_target      CONSTANT PLS_INTEGER := 87;  -- Profiler 的 LINE_NO
+  v_context     CONSTANT PLS_INTEGER := 3;
+BEGIN
+  SELECT text INTO v_source
+  FROM all_source
+  WHERE owner = 'APP_USER'
+    AND name  = 'SP_35_CREATEMONTHDYZF_NJ'
+    AND type  = 'PROCEDURE'
+    AND line  = 1;
+
+  v_source_len := DBMS_LOB.GETLENGTH(v_source);
+
+  FOR v_line IN 1 .. v_target + v_context LOOP
+    EXIT WHEN v_start > v_source_len;
+    v_end := DBMS_LOB.INSTR(v_source, CHR(10), v_start, 1);
+    IF v_end = 0 THEN
+      v_end := v_source_len + 1;
+    END IF;
+
+    IF v_line >= GREATEST(1, v_target - v_context) THEN
+      v_line_text := NULL;
+      IF v_end > v_start THEN
+        v_line_text := RTRIM(
+          DBMS_LOB.SUBSTR(v_source, LEAST(1000, v_end - v_start), v_start),
+          CHR(13)
+        );
+      END IF;
+
+      IF v_line = v_target THEN
+        DBMS_OUTPUT.PUT_LINE('> ' || v_line || ' | ' || v_line_text);
+      ELSE
+        DBMS_OUTPUT.PUT_LINE('  ' || v_line || ' | ' || v_line_text);
+      END IF;
+    END IF;
+
+    v_start := v_end + 1;
+  END LOOP;
+END;
+/
+```
+
+若目标行超出 CLOB 的范围，核对对象类型、包体版本与统计批次。若拿不到源码，确认采集账号能否通过 `ALL_SOURCE` 查看该对象，或由对象属主导出对应版本。匿名块的源码应使用当时提交的块文本。
+
+### 过程长时间未返回时先查 ASH
+
+在连接 B 观察仍在运行的连接 A。结合登录用户、`TOP_INFO` 和当前 `INFO` 确认会话，记录节点、服务端 `ID`、当前 `TRACE_ID` 和 `ACTION`。`TRACE_ID` 可能属于当前内部 SQL，入口确认方法见前文第 03 段。 [GV$OB_PROCESSLIST（V4.3.5 Oracle 模式）](https://docs.oceanbase.com/oceanbase-database/V4.3.5-gv-ob_processlist-oracle-compatible-mode)
+
+```sql
+-- 连接 B，先定位目标会话，也可以用已知的 p.id 过滤。
+SELECT p.svr_ip, p.svr_port, p.id AS server_sid, p."USER" AS login_user,
+       p.time AS current_sec, p.state, p.sql_id, p.trace_id, p.action,
+       SUBSTR(p.top_info, 1, 400) AS outer_text,
+       SUBSTR(p.info, 1, 400) AS current_text
+FROM sys.gv$ob_processlist p
+WHERE p."USER" = 'APP_USER'
+  AND (INSTR(UPPER(p.top_info), 'SP_35_CREATEMONTHDYZF_NJ') > 0
+    OR INSTR(UPPER(p.info), 'SP_35_CREATEMONTHDYZF_NJ') > 0)
+ORDER BY p.time DESC;
+```
+
+把节点和会话号替换为查询结果。下面按最近 5 分钟的 ASH 样本分组，包含阶段标记 `ACTION`。若会话在窗口内执行过其他调用，把采样下界收紧到本次过程的开始时刻。 [GV$OB_ACTIVE_SESSION_HISTORY（V4.3.5 Oracle 模式）](https://docs.oceanbase.com/oceanbase-database/V4.3.5-gv-ob_active_session_history-oracle-compatible-mode)
+
+```sql
+SELECT action, session_state, event, blocking_session_id,
+       sql_id, plsql_object_id, plsql_subprogram_name,
+       in_plsql_execution, in_sql_execution,
+       COUNT(*) AS samples,
+       MIN(sample_time) AS first_sample,
+       MAX(sample_time) AS last_sample
+FROM sys.gv$ob_active_session_history
+WHERE svr_ip = '192.0.2.10'
+  AND svr_port = 2882
+  AND session_id = 123456
+  AND sample_time >= CAST(SYSTIMESTAMP AS TIMESTAMP) - INTERVAL '5' MINUTE
+GROUP BY action, session_state, event, blocking_session_id,
+         sql_id, plsql_object_id, plsql_subprogram_name,
+         in_plsql_execution, in_sql_execution
+ORDER BY samples DESC, last_sample DESC;
+```
+
+- `WAITING` 样本集中在锁等待且有 `BLOCKING_SESSION_ID` 时，优先查阻塞事务，保存阻塞会话和等待时段。
+- `IN_SQL_EXECUTION = 'Y'` 的样本集中在某个 `SQL_ID` 时，先定位该子 SQL。仍在执行的请求可能尚未写入 SQL Audit，其余已完成的请求仍可按前文用 `PL_TRACE_ID` 汇总。
+- `ON CPU` 样本集中在某个 PL 子程序且 `IN_SQL_EXECUTION = 'N'` 时，重点检查该子程序的循环、计算或集合处理，再安排行级采集。
+- `SAMPLES` 是采样次数，用于判断时间集中在哪个阶段。ASH 的 `SQL_PLAN_LINE_ID` 是计划算子行号，PL 源码行号来自 Profiler 的 `LINE#`。
+
+### 限时采集并保留已有 Profiler 结果
+
+复现连接 A 可以用会话变量 `ob_pl_block_timeout` 给顶层 PL 调用设置时限。下面的 60 秒是示例，单位为微秒。让客户端超时晚于服务端限制，并确认调用返回后工具能继续使用原物理连接。用专用连接隔离这项会话设置。 [OceanBase V4.3.5 系统变量总览](https://www.oceanbase.com/docs/common-oceanbase-database-cn-1000000002013480) · [BP1 顶层 PL 超时实现](https://github.com/oceanbase/oceanbase/blob/v4.3.5_CE_BP1/src/pl/ob_pl.cpp#L634)
+
+```sql
+-- 连接 A，首次使用时先执行前面的 OB_INIT_OBJECTS。
+ALTER SESSION SET ob_pl_block_timeout = 60000000;
+
+CALL DBMS_PROFILER.START_PROFILER(run_comment => 'sp_month_60s_001');
+
+CALL APP_USER.SP_35_CREATEMONTHDYZF_NJ(/* 填写实际参数 */);
+
+-- 逐条执行。即使上一条返回超时错误，也用连接 A 停止和保存采集。
+CALL DBMS_PROFILER.STOP_PROFILER();
+
+SELECT runid, run_owner, run_date, run_comment
+FROM plsql_profiler_runs
+WHERE run_comment = 'sp_month_60s_001'
+ORDER BY runid DESC;
+```
+
+`STOP_PROFILER` 会尝试写入本会话已收集的数据。按查到的 `RUNID` 执行前面的排名。把结论标成部分样本，卡住的那条语句可能还没有完整记录。超时触发后也可能有取消和事务清理时间。过程已提交的业务写入会保留。 [BP1 的 STOP_PROFILER 实现](https://github.com/oceanbase/oceanbase/blob/v4.3.5_CE_BP1/src/share/inner_table/sys_package/dbms_profiler_body.sql#L112-L124)
+
+如果需要主动中断这次采集，先保存连接 B 的现场查询结果。确认节点、会话号、过程文本和权限后，可以从连接 B 取消指定语句。下面的会话号是示例，请替换为已核实的服务端会话号。等待连接 A 返回，再回到 A 执行上面的 `STOP_PROFILER`。 [Oracle 模式 KILL（V4.3.5）](https://docs.oceanbase.com/oceanbase-database/V4.3.5-kill-oracle-compatible-mode)
+
+```sql
+-- 连接 B，仅在确认并获准中断该语句后执行。
+KILL QUERY 123456;
+```
+
+Profiler 采集状态属于连接 A。连接已经被关闭时，仅能使用此前已成功写入的统计数据、ASH 和 SQL Audit。若仍有连接但统计表为空，检查本次调用是否已结束、是否在原物理连接停止采集，以及统计对象是否建在执行采集的 schema 下。
+
+### 用阶段标记缩小排查范围
+
+如果 ASH 只能定位到 PL 子程序，而限时采集又没覆盖卡住的那行，可在测试版过程的业务阶段入口调用 `DBMS_APPLICATION_INFO.SET_ACTION`。连接 B 可以在前面的 PROCESSLIST 和 ASH SQL 中看到 `ACTION`。先标记几个大阶段，经复现找到耗时集中阶段后，再在该阶段内部细分。放在阶段或批次入口即可，避免在高频循环每次迭代都写标记。 [SET_ACTION 文档](https://docs.oceanbase.com/oceanbase-database/V4.2.1-set_action-oracle-compatible-mode) · [V4.3.5 ASH 的 ACTION 字段](https://docs.oceanbase.com/oceanbase-database/V4.3.5-gv-ob_active_session_history-oracle-compatible-mode)
+
+下面是可执行的标记示例。在目标过程的测试副本中，将各条 `SET_ACTION` 放到对应的现有代码之前，用同一批输入复现。
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_rows  PLS_INTEGER;
+  v_total NUMBER := 0;
+BEGIN
+  DBMS_APPLICATION_INFO.SET_ACTION('SP_MONTH:LOAD_DATA');
+  SELECT COUNT(*) INTO v_rows FROM dual;
+
+  DBMS_APPLICATION_INFO.SET_ACTION('SP_MONTH:CALC_MONTH');
+  FOR i IN 1 .. 1000 LOOP
+    v_total := v_total + i * v_rows;
+  END LOOP;
+
+  DBMS_APPLICATION_INFO.SET_ACTION('SP_MONTH:OUTPUT');
+  DBMS_OUTPUT.PUT_LINE('total=' || v_total);
+
+  DBMS_APPLICATION_INFO.SET_ACTION(NULL);
+EXCEPTION
+  WHEN OTHERS THEN
+    DBMS_APPLICATION_INFO.SET_ACTION(NULL);
+    RAISE;
+END;
+/
+```
+
+如果复现已经启用了 Profiler，并且需要在长阶段开始前保存已完成阶段的数据，可以在测试版过程的阶段边界加入下面这一行。让采集连接 A 执行到这个位置，并保持其使用初始化统计对象的账号上下文。过程卡在阶段中间时，连接 B 仍可通过 `ACTION` 查看大致位置，已保存的数据覆盖此前到达的采集点。 [DBMS_PROFILER 的 FLUSH_DATA 说明](https://docs.oceanbase.com/jp/oceanbase-database/V4.3.5-dbms_profiler-overview-oracle-compatible-mode)
+
+```sql
+-- 加到连接 A 执行的测试版 PL 过程体中。
+DBMS_PROFILER.FLUSH_DATA();
+```
+
+**验证范围**　接口和版本相关字段已对照官方文档及 BP1 公开源码。已用模拟数据检查行级排名、ASH 筛选与 CLOB 换行定位逻辑。示例尚未在 4.3.5.1 企业版 Oracle 租户执行。
